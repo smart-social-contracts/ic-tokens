@@ -1,5 +1,11 @@
 name: Release
 
+# Run by hand on main. The build job bumps version.txt (scripts/bump_version.sh) and builds the canisters with a
+# read-only token. The release job builds nothing: it pushes the version commit to main with its tag, and attaches
+# the build's files, with checksums.txt over every one, to a *draft* release. The draft is published by signing
+# checksums.txt with the release key (scripts/sign-release.sh in smart-social-contracts/.github); release-verify.yml
+# then checks the signature and the files.
+
 on:
   workflow_dispatch:
     inputs:
@@ -13,22 +19,27 @@ on:
           - minor
           - major
 
+permissions:
+  contents: read
+
 env:
   ICP_DEV_IMAGE: ghcr.io/smart-social-contracts/icp-dev-env:db60540
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.VERSION }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
       
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.10'
       
@@ -37,20 +48,22 @@ jobs:
       
       - name: Bump version
         id: version
+        env:
+          RELEASE_TYPE: ${{ inputs.release_type }}
         run: |
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          ./scripts/bump_version.sh ${{ github.event.inputs.release_type }}
+          ./scripts/bump_version.sh "$RELEASE_TYPE"
           NEW_VERSION=$(cat version.txt)
-          echo "VERSION=v${NEW_VERSION}" >> $GITHUB_OUTPUT
-      
+          echo "VERSION=v${NEW_VERSION}" >> "$GITHUB_OUTPUT"
+
       - name: Build artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           mkdir -p artifacts
           docker run --rm \
             -v "$(pwd):/workspace" \
             -w /workspace \
-            -e VERSION="${{ steps.version.outputs.VERSION }}" \
+            -e VERSION \
             ${{ env.ICP_DEV_IMAGE }} bash -c '
           set -e
           dfxvm default 0.29.0
@@ -71,20 +84,68 @@ jobs:
           
           echo "Version: $VERSION" >> /workspace/artifacts/BUILD_INFO.txt'
       
-      - name: Commit and push version
+      # Exactly the files the draft gets, and checksums.txt over every one of them.
+      - name: Collect the release files and their checksums
         run: |
-          git add version.txt
-          git commit -m "Bump version to ${{ steps.version.outputs.VERSION }}"
-          git push origin main
-      
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+          mkdir release-files
+          cp artifacts/token_backend.wasm.gz artifacts/token_backend.wasm artifacts/token_backend.did \
+             artifacts/token_frontend.wasm.gz artifacts/token_frontend.wasm artifacts/token_frontend.did \
+             artifacts/nft_backend.wasm.gz artifacts/nft_backend.wasm artifacts/nft_backend.did \
+             artifacts/nft_frontend.wasm.gz artifacts/nft_frontend.wasm artifacts/nft_frontend.did \
+             artifacts/BUILD_INFO.txt \
+             release-files/
+          {
+            echo "# SHA-256 checksums for release assets"
+            (cd release-files && sha256sum -- *)
+          } > checksums.txt
+          mv checksums.txt release-files/
+          cat release-files/checksums.txt
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          tag_name: ${{ steps.version.outputs.VERSION }}
-          name: Release ${{ steps.version.outputs.VERSION }}
+          name: release-files
+          path: release-files/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      # version.txt gets the version the build job computed with scripts/bump_version.sh, so that this job installs
+      # nothing. The workflow pushes the tag itself: a draft release makes no tag until it is published, and
+      # sign-release.sh signs a tag's commit.
+      - name: Commit and push version and tag
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          echo "${VERSION#v}" > version.txt
+          git add version.txt
+          git commit -m "Bump version to $VERSION"
+          git tag "$VERSION"
+          git push --atomic origin main "refs/tags/$VERSION"
+
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-files
+          path: release-files
+
+      - name: Create draft release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.build.outputs.version }}
+          name: Release ${{ needs.build.outputs.version }}
           body: |
-            ## IC Tokens Release ${{ steps.version.outputs.VERSION }}
-            
+            ## IC Tokens Release ${{ needs.build.outputs.version }}
+
             ### Modules
             - **Token (ICRC-1)**: Fungible token implementation
             - **NFT (ICRC-7/ICRC-37)**: Non-fungible token implementation
@@ -97,21 +158,10 @@ jobs:
             #### NFT (ICRC-7/ICRC-37)
             - `nft_backend.wasm` - NFT backend canister (Basilisk Python)
             - `nft_frontend.wasm` - NFT frontend canister (SvelteKit)
-          files: |
-            artifacts/token_backend.wasm.gz
-            artifacts/token_backend.wasm
-            artifacts/token_backend.did
-            artifacts/token_frontend.wasm.gz
-            artifacts/token_frontend.wasm
-            artifacts/token_frontend.did
-            artifacts/nft_backend.wasm.gz
-            artifacts/nft_backend.wasm
-            artifacts/nft_backend.did
-            artifacts/nft_frontend.wasm.gz
-            artifacts/nft_frontend.wasm
-            artifacts/nft_frontend.did
-            artifacts/BUILD_INFO.txt
-          draft: false
+
+            `checksums.txt` lists the SHA-256 of every file; `checksums.txt.asc` is its signature by the release key.
+          files: release-files/*
+          fail_on_unmatched_files: true
+          # Stays a draft until checksums.txt is signed with the release key.
+          draft: true
           prerelease: false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
