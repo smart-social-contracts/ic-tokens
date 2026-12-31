@@ -4,9 +4,11 @@ Integration tests for ICRC-7/ICRC-37 NFT backend.
 Uses dfx canister calls with --output json to test the deployed canister.
 """
 
+import base64
 import json
 import subprocess
 import sys
+import zlib
 
 # Colors for output
 GREEN = "\033[92m"
@@ -54,6 +56,18 @@ def get_principal(identity: str = None) -> str:
 
     result = subprocess.run(cmd, capture_output=True, text=True)
     return result.stdout.strip()
+
+
+def numbered_principal(number: int) -> str:
+    """A valid principal, different for each number."""
+    raw = number.to_bytes(4, "big")
+    text = base64.b32encode(zlib.crc32(raw).to_bytes(4, "big") + raw).decode().lower().rstrip("=")
+    return "-".join(text[i:i + 5] for i in range(0, len(text), 5))
+
+
+def approval_info(spender: str) -> str:
+    account = f'record {{ owner = principal "{spender}"; subaccount = null }}'
+    return f"approval_info = record {{ spender = {account}; from_subaccount = null; expires_at = null; memo = null; created_at_time = null }}"
 
 
 def assert_equals(expected, actual, test_name: str):
@@ -721,6 +735,58 @@ def run_tests():
     assert_contains(result, "true", "controller removes bob from authorized minters")
 
     # ==========================================
+    # Approval Lists
+    # ==========================================
+    print()
+    print("--- Approval List Tests ---")
+
+    def approve(numbers, token_id=2):
+        records = "; ".join(f"record {{ token_id = {token_id} : nat; {approval_info(numbered_principal(n))} }}" for n in numbers)
+        return dfx_call("icrc37_approve_tokens", f"(vec {{ {records} }})", identity="test_charlie")
+
+    def approved(token_id=2):
+        return len(dfx_call("icrc37_get_token_approvals", f"({token_id} : nat, null, opt (1000 : nat))"))
+
+    assert_equals(0, approved(), "token #2 starts without approvals")
+    for first in range(0, 100, 25):
+        approve(range(first, first + 25))
+    assert_equals(100, approved(), "a token takes 100 approvals")
+    assert_contains(approve([100]), "At most 100 approvals", "a token takes no more than 100 approvals")
+    assert_contains(approve([7]), "Ok", "an approved spender can be approved again")
+    assert_equals(100, approved(), "a second approval of a spender replaces the first")
+    assert_contains(approve([100], token_id=4), "Ok", "another token's approvals are counted apart")
+
+    spender = f'opt record {{ owner = principal "{numbered_principal(7)}"; subaccount = null }}'
+    revoke = f"(vec {{ record {{ token_id = 2 : nat; spender = {spender}; from_subaccount = null; memo = null; created_at_time = null }} }})"
+    assert_contains(dfx_call("icrc37_revoke_token_approvals", revoke, identity="test_charlie"), "Ok", "revoke one approval")
+    assert_equals(99, approved(), "the other 99 approvals are kept")
+    assert_contains(approve([100]), "Ok", "a revoked approval makes room for another")
+
+    result = dfx_call(
+        "icrc7_transfer",
+        f'(vec {{ record {{ from_subaccount = null; to = record {{ owner = principal "{alice}"; subaccount = null }}; token_id = 2 : nat; memo = null; created_at_time = null }} }})',
+        identity="test_charlie",
+    )
+    assert_contains(result, "Ok", "charlie transfers NFT #2 to alice")
+    assert_equals(0, approved(), "a transfer clears the token's approvals")
+    assert_equals(1, approved(token_id=4), "a transfer keeps the approvals of other tokens")
+    revoke = "(vec { record { token_id = 4 : nat; spender = null; from_subaccount = null; memo = null; created_at_time = null } })"
+    assert_contains(dfx_call("icrc37_revoke_token_approvals", revoke, identity="test_charlie"), "Ok", "revoke all approvals")
+    assert_equals(0, approved(token_id=4), "no approval is left for token #4")
+
+    def collection_approved():
+        account = f'record {{ owner = principal "{alice}"; subaccount = null }}'
+        return len(dfx_call("icrc37_get_collection_approvals", f"({account}, null, opt (1000 : nat))"))
+
+    records = "; ".join(f"record {{ {approval_info(numbered_principal(n))} }}" for n in (1, 2, 2))
+    dfx_call("icrc37_approve_collection", f"(vec {{ {records} }})", identity="test_alice")
+    assert_equals(2, collection_approved(), "alice approves two spenders for her collection")
+    for spender, left in ((f'opt record {{ owner = principal "{numbered_principal(1)}"; subaccount = null }}', 1), ("null", 0)):
+        revoke = f"(vec {{ record {{ spender = {spender}; from_subaccount = null; memo = null; created_at_time = null }} }})"
+        dfx_call("icrc37_revoke_collection_approvals", revoke, identity="test_alice")
+        assert_equals(left, collection_approved(), f"alice revokes until {left} are left")
+
+    # ==========================================
     # Summary
     # ==========================================
     print()
@@ -734,5 +800,34 @@ def run_tests():
         return 1
 
 
+def run_upgrade_tests():
+    """An upgrade lists the approvals of a collection from v0.1.0, which entrypoint.sh installed."""
+    alice, bob, charlie = (get_principal(f"test_{name}") for name in ("alice", "bob", "charlie"))
+    alices = f'record {{ owner = principal "{alice}"; subaccount = null }}'
+    for token_id in (7, 8):
+        dfx_call("mint", f"(record {{ token_id = opt ({token_id} : nat); owner = {alices}; metadata = null }})")
+    for token_id, spender in ((7, bob), (7, bob), (7, charlie), (8, bob)):
+        record = f"record {{ token_id = {token_id} : nat; {approval_info(spender)} }}"
+        dfx_call("icrc37_approve_tokens", f"(vec {{ {record} }})", identity="test_alice")
+
+    subprocess.run(["dfx", "deploy", "nft_backend", "--mode", "upgrade", "--yes"], check=True)
+
+    def approved(token_id):
+        return len(dfx_call("icrc37_get_token_approvals", f"({token_id} : nat, null, null)"))
+
+    assert_equals(2, approved(7), "the latest approval of each spender of token #7 is listed")
+    assert_equals(1, approved(8), "the approval of token #8 is listed")
+    transfer = f'from = {alices}; to = record {{ owner = principal "{bob}"; subaccount = null }}; token_id = 7 : nat'
+    result = dfx_call(
+        "icrc37_transfer_from",
+        f"(vec {{ record {{ spender_subaccount = null; {transfer}; memo = null; created_at_time = null }} }})",
+        identity="test_bob",
+    )
+    assert_contains(result, "Ok", "an approval from before the upgrade moves token #7")
+    assert_equals(0, approved(7), "the transfer clears the approvals of token #7")
+    assert_equals(1, approved(8), "the transfer keeps the approval of token #8")
+    return failed
+
+
 if __name__ == "__main__":
-    sys.exit(run_tests())
+    sys.exit(run_upgrade_tests() if sys.argv[1:] == ["upgrade"] else run_tests())
