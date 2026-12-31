@@ -32,6 +32,9 @@ jobs:
           set -e
           pip install -q -r token/requirements.txt
 
+          echo '=== Unit Tests (Token) ==='
+          ./token/scripts/run_tests.sh
+
           echo '=== Linting ==='
           pip install -q flake8 black isort
           ./token/scripts/run_linters.sh

@@ -203,6 +203,13 @@ DEFAULT_TOKEN_SYMBOL = "SMPL"
 DEFAULT_TOKEN_DECIMALS = 8
 DEFAULT_TOKEN_FEE = 10_000
 
+NOT_AN_AMOUNT = "The amount must be a whole number, not negative and below 2^128"
+
+
+def is_amount(value) -> bool:
+    # basilisk hands over the type the caller wrote: a declared nat can arrive as an int or a float.
+    return type(value) is int and 0 <= value < 2**128
+
 
 class MetadataHelper:
     @staticmethod
@@ -444,6 +451,8 @@ class TransactionHelper:
 @init
 def init_(args: InitArgs) -> void:
     logger.info("Initializing token canister")
+    if not (is_amount(args["total_supply"]) and is_amount(args["fee"])):
+        ic.trap("The total supply and the fee must be whole numbers of zero or more")
     initial_owner = args.get("initial_owner")
     deployer = initial_owner.to_str() if initial_owner else ic.caller().to_str()
     OwnerHelper.set_owner(deployer)
@@ -518,7 +527,11 @@ def icrc1_transfer(args: TransferArgs) -> TransferResult:
     logger.info(
         f"Transfer request: {caller} -> {args['to']['owner'].to_str()}, amount: {args['amount']}"
     )
-    fee = args.get("fee") if args.get("fee") is not None else MetadataHelper.get_fee()
+    fee = MetadataHelper.get_fee()
+    if args.get("fee") is not None and args["fee"] != fee:
+        return TransferResult(
+            success=False, block_index=None, error=f"Bad fee: the fee is {fee}"
+        )
     return _execute_transfer(
         caller,
         args.get("from_subaccount"),
@@ -537,6 +550,9 @@ def _execute_transfer(
     fee: nat,
     memo,
 ) -> TransferResult:
+    if not is_amount(amount):
+        return TransferResult(success=False, block_index=None, error=NOT_AN_AMOUNT)
+
     frozen = FreezeHelper.get_frozen(from_owner, from_subaccount)
     if frozen:
         logger.warning(f"Transfer blocked: account {from_owner} is frozen")
@@ -565,11 +581,12 @@ def _execute_transfer(
             error="Sender and recipient must differ",
         )
 
-    recipient_balance = TokenHelper.get_balance(recipient, to_account.get("subaccount"))
-
     TokenHelper.set_balance(
         from_owner, sender_balance - total_deduction, from_subaccount
     )
+    # Read after the debit: when sender and recipient are the same account,
+    # only the fee must leave it.
+    recipient_balance = TokenHelper.get_balance(recipient, to_account.get("subaccount"))
     TokenHelper.set_balance(
         recipient, recipient_balance + amount, to_account.get("subaccount")
     )
@@ -642,6 +659,11 @@ def mint(args: MintArgs) -> MintResult:
             block_index=None,
         )
 
+    if not is_amount(args["amount"]):
+        return MintResult(
+            success=False, new_balance=None, error=NOT_AN_AMOUNT, block_index=None
+        )
+
     recipient = args["to"]["owner"].to_str()
     current_balance = TokenHelper.get_balance(recipient, args["to"].get("subaccount"))
     new_balance = current_balance + args["amount"]
@@ -697,6 +719,8 @@ def forced_transfer(args: ForcedTransferArgs) -> AuthorityResult:
     from_sub = from_account.get("subaccount")
     to_sub = to_account.get("subaccount")
     amount = args["amount"]
+    if not is_amount(amount):
+        return AuthorityResult(Err=AuthorityError(GenericError=NOT_AN_AMOUNT))
 
     if from_owner == to_owner and (from_sub or None) == (to_sub or None):
         return AuthorityResult(Err=AuthorityError(InvalidRecipient=null))
