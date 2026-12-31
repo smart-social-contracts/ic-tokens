@@ -13,6 +13,9 @@ on:
       - '.github/workflows/ci-token.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   ICP_DEV_IMAGE: ghcr.io/smart-social-contracts/icp-dev-env:db60540
 
