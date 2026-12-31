@@ -191,6 +191,7 @@ class MockDatabase:
 
     @classmethod
     def init(cls, db_storage=None, audit_enabled=False):
+        cls.audit_enabled = audit_enabled
         cls._instance = cls()
 
     @classmethod
@@ -1187,6 +1188,17 @@ def test_transfer_amounts_and_fees():
         return False
 
 
+def test_no_audit_log():
+    """The database keeps no copy of each write in memory: nothing reads one"""
+    import main  # noqa: F401
+
+    if MockDatabase.audit_enabled:
+        print_failure("no_audit_log failed")
+        return False
+    print_success("no_audit_log tests passed")
+    return True
+
+
 def run_tests():
     """Run all tests and report results"""
     print(f"{BOLD}Running Token Backend Tests...{RESET}\n")
@@ -1218,6 +1230,7 @@ def run_tests():
         test_test_transfer,
         test_test_transfer_denied_without_test_mode,
         test_transfer_amounts_and_fees,
+        test_no_audit_log,
         # Indexer tests
         test_transaction_helper_block_index,
         test_transaction_helper_log_transaction,

@@ -24,7 +24,7 @@ from ic_python_logging import get_logger
 storage = StableBTreeMap[str, str](
     memory_id=1, max_key_size=200, max_value_size=100_000
 )
-Database.init(db_storage=storage, audit_enabled=True)
+Database.init(db_storage=storage)
 
 logger = get_logger("token")
 
