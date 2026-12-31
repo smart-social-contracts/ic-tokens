@@ -8,6 +8,7 @@ import base64
 import json
 import subprocess
 import sys
+import tempfile
 import zlib
 
 # Colors for output
@@ -20,9 +21,12 @@ passed = 0
 failed = 0
 
 
-def dfx_call(method: str, args: str = "()", identity: str = None) -> dict:
+CANDID = "src/nft_backend/nft_backend.did"
+
+
+def dfx_call(method: str, args: str = "()", identity: str = None, candid: str = CANDID) -> dict:
     """Call a canister method using dfx and return JSON result."""
-    cmd = ["dfx", "canister", "call", "nft_backend", method, args, "--output", "json"]
+    cmd = ["dfx", "canister", "call", "nft_backend", method, args, "--output", "json", "--candid", candid]
     if identity:
         cmd.extend(["--identity", identity])
 
@@ -785,6 +789,24 @@ def run_tests():
         revoke = f"(vec {{ record {{ spender = {spender}; from_subaccount = null; memo = null; created_at_time = null }} }})"
         dfx_call("icrc37_revoke_collection_approvals", revoke, identity="test_alice")
         assert_equals(left, collection_approved(), f"alice revokes until {left} are left")
+
+    # ==========================================
+    # Token IDs
+    # ==========================================
+    print()
+    print("--- Token ID Tests ---")
+
+    to_bob = f'owner = record {{ owner = principal "{bob}"; subaccount = null }}; metadata = null'
+    result = dfx_call("icrc7_owner_of", "(6 : nat)")
+    assert_true(result is None or result == [], "token #6 is not the sixth token, #100")
+    assert_contains(dfx_call("mint", f"(record {{ token_id = opt (6 : nat); {to_bob} }})"), "Ok", "mint NFT #6 succeeds")
+    supply = dfx_call("icrc7_total_supply")
+    with tempfile.NamedTemporaryFile("w", suffix=".did") as other:
+        other.write(open(CANDID).read().replace("token_id : opt nat; owner", "token_id : opt int; owner"))
+        other.flush()
+        result = dfx_call("mint", f"(record {{ token_id = opt (-5 : int); {to_bob} }})", candid=other.name)
+    assert_contains(result, "not negative", "mint refuses a negative token ID")
+    assert_equals(supply, dfx_call("icrc7_total_supply"), "the supply is unchanged")
 
     # ==========================================
     # Summary

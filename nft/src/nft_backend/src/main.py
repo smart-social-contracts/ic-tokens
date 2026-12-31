@@ -457,7 +457,7 @@ def _is_token_frozen(token) -> bool:
 
 def _get_token(token_id: nat) -> Opt[NFTToken]:
     """Get token by ID."""
-    return NFTToken[int(token_id)]
+    return NFTToken["id", int(token_id)]
 
 
 def _is_owner(token: NFTToken, account: Account) -> bool:
@@ -1212,7 +1212,10 @@ def mint(arg: MintArg) -> MintResult:
         token_id = collection.next_token_id
         collection.next_token_id = token_id + 1
     else:
-        token_id = int(requested_token_id)
+        if type(requested_token_id) is not int or requested_token_id < 0:
+            message = "The token_id must be a whole number, not negative"
+            return MintResult(Err=MintError(GenericError=GenericError(error_code=1, message=message)))
+        token_id = requested_token_id
         # Keep the counter ahead of any explicitly chosen ID.
         if collection.next_token_id <= token_id:
             collection.next_token_id = token_id + 1
