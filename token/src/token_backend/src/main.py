@@ -558,7 +558,11 @@ def _execute_transfer(
         )
 
     recipient = to_account["owner"].to_str()
-    if recipient == from_owner and not from_subaccount and not to_account.get("subaccount"):
+    if (
+        recipient == from_owner
+        and not from_subaccount
+        and not to_account.get("subaccount")
+    ):
         return TransferResult(
             success=False,
             block_index=None,
@@ -799,9 +803,7 @@ def transfer_authority(args: TransferAuthorityArgs) -> AuthorityResult:
     """
     caller = ic.caller()
     if not AuthorityHelper.is_authority(caller):
-        logger.warning(
-            f"Unauthorized transfer_authority attempt by {caller.to_str()}"
-        )
+        logger.warning(f"Unauthorized transfer_authority attempt by {caller.to_str()}")
         return AuthorityResult(Err=AuthorityError(Unauthorized=null))
 
     old_authority = AuthorityHelper.get_authority() or ""
@@ -893,9 +895,7 @@ def update_token_metadata(args: UpdateMetadataArgs) -> UpdateMetadataResult:
     logger.info(
         f"Token metadata updated by {caller.to_str()}: name={name}, symbol={symbol}"
     )
-    return UpdateMetadataResult(
-        success=True, error=None, name=name, symbol=symbol
-    )
+    return UpdateMetadataResult(success=True, error=None, name=name, symbol=symbol)
 
 
 @query

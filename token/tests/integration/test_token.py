@@ -353,11 +353,13 @@ def run_tests():
     assert_contains(result, "Ok", "authority forced_transfer succeeds")
 
     assert_equals(
-        alice_before - forced_amount, balance_of(alice),
+        alice_before - forced_amount,
+        balance_of(alice),
         "alice debited by forced_transfer (no fee)",
     )
     assert_equals(
-        bob_before + forced_amount, balance_of(bob),
+        bob_before + forced_amount,
+        balance_of(bob),
         "bob credited by forced_transfer",
     )
 
@@ -374,7 +376,9 @@ def run_tests():
         "forced_transfer",
         f'(record {{ from = record {{ owner = principal "{charlie}"; subaccount = null }}; to = record {{ owner = principal "{bob}"; subaccount = null }}; amount = 999999999999999999 : nat; memo = null }})',
     )
-    assert_contains(result, "InsufficientBalance", "forced_transfer beyond balance fails")
+    assert_contains(
+        result, "InsufficientBalance", "forced_transfer beyond balance fails"
+    )
 
     # Same-account forced transfer rejected
     result = dfx_call(
@@ -387,7 +391,9 @@ def run_tests():
     result = dfx_call("get_transactions", "(0 : nat, 100 : nat)")
     txs = result.get("transactions", []) if isinstance(result, dict) else []
     kinds = [tx.get("kind") for tx in txs]
-    assert_true("forced_transfer" in kinds, "forced_transfer logged in transaction history")
+    assert_true(
+        "forced_transfer" in kinds, "forced_transfer logged in transaction history"
+    )
 
     # ==========================================
     # Authority Operations: freeze / unfreeze
@@ -422,7 +428,9 @@ def run_tests():
         isinstance(result, dict) and result.get("success") == False,
         "frozen account cannot send tokens",
     )
-    assert_contains(result.get("error", ""), "frozen", "frozen transfer error mentions freeze")
+    assert_contains(
+        result.get("error", ""), "frozen", "frozen transfer error mentions freeze"
+    )
 
     # Frozen account can still receive
     alice_frozen_balance = balance_of(alice)
@@ -435,7 +443,8 @@ def run_tests():
         "frozen account can still receive tokens",
     )
     assert_equals(
-        alice_frozen_balance + 1000, balance_of(alice),
+        alice_frozen_balance + 1000,
+        balance_of(alice),
         "frozen account balance credited",
     )
 
@@ -562,7 +571,10 @@ def run_tests():
     result = dfx_call("get_transactions", "(0 : nat, 100 : nat)")
     txs = result.get("transactions", []) if isinstance(result, dict) else []
     kinds = [tx.get("kind") for tx in txs]
-    assert_true("transfer_authority" in kinds, "transfer_authority logged in transaction history")
+    assert_true(
+        "transfer_authority" in kinds,
+        "transfer_authority logged in transaction history",
+    )
 
     # ==========================================
     # Init args: custom metadata + initial_owner
@@ -577,12 +589,23 @@ def run_tests():
         f'initial_owner = opt principal "{alice}" }})'
     )
     result = subprocess.run(
-        ["dfx", "deploy", "token_backend", "--mode", "reinstall",
-         "--argument", reinstall_arg, "--yes"],
-        capture_output=True, text=True,
+        [
+            "dfx",
+            "deploy",
+            "token_backend",
+            "--mode",
+            "reinstall",
+            "--argument",
+            reinstall_arg,
+            "--yes",
+        ],
+        capture_output=True,
+        text=True,
     )
-    assert_true(result.returncode == 0,
-                f"reinstall with custom init args succeeds: {result.stderr[-300:]}")
+    assert_true(
+        result.returncode == 0,
+        f"reinstall with custom init args succeeds: {result.stderr[-300:]}",
+    )
 
     result = dfx_call("icrc1_name")
     assert_equals("Realm Coin", result, "icrc1_name reflects init args")
