@@ -19,6 +19,7 @@ from basilisk import (
     nat64,
     blob,
     null,
+    post_upgrade,
     Opt,
     Principal,
     query,
@@ -39,7 +40,7 @@ from ic_python_logging import get_logger
 storage = StableBTreeMap[str, str](
     memory_id=1, max_key_size=200, max_value_size=100_000
 )
-Database.init(db_storage=storage, audit_enabled=True)
+Database.init(db_storage=storage)
 
 logger = get_logger("nft_backend")
 
@@ -456,7 +457,7 @@ def _is_token_frozen(token) -> bool:
 
 def _get_token(token_id: nat) -> Opt[NFTToken]:
     """Get token by ID."""
-    return NFTToken[int(token_id)]
+    return NFTToken["id", int(token_id)]
 
 
 def _is_owner(token: NFTToken, account: Account) -> bool:
@@ -499,6 +500,72 @@ def _is_approved(token: NFTToken, spender: Account) -> bool:
             return True
     
     return False
+
+
+MAX_APPROVALS = 100  # for one token, and for one account's whole collection
+TOO_MANY_APPROVALS = GenericError(error_code=1, message=f"At most {MAX_APPROVALS} approvals: revoke one first")
+
+
+def _approvals_key(approval_type: str, token_id: int = 0, principal: str = "", subaccount: str = "") -> str:
+    """The key, in stable memory, of a token's approvals or of an account's approvals for its whole collection."""
+    if approval_type == "token":
+        return f"approvals@{token_id}"
+    return f"approvals@{principal}:{subaccount}"
+
+
+def _approvals(key: str) -> list:
+    approvals = [NFTApproval.load(entity_id) for entity_id in (storage.get(key) or "").split()]
+    return [a for a in approvals if a]
+
+
+def _drop_approvals(key: str, drop) -> None:
+    """Delete the approvals under a key that `drop` picks."""
+    left = []
+    for approval in _approvals(key):
+        if drop(approval):
+            approval.delete()
+        else:
+            left.append(approval._id)
+    storage.insert(key, " ".join(left))
+
+
+def _list_new_approvals() -> None:
+    """Put each approval that is not listed yet, and is the latest of its spender, under its key."""
+    new = {}
+    for entity_id in range(int(storage.get("approvals_listed") or 0) + 1, NFTApproval.max_id() + 1):
+        a = NFTApproval.load(str(entity_id))
+        if a and NFTApproval[a.id] == a:
+            key = _approvals_key(a.approval_type, a.token_id, a.owner_principal, a.owner_subaccount)
+            new.setdefault(key, (storage.get(key) or "").split()).append(a._id)
+    for key, entity_ids in new.items():
+        storage.insert(key, " ".join(entity_ids))
+    storage.insert("approvals_listed", str(NFTApproval.max_id()))
+
+
+def _approve(approval_type: str, token_id: int, owner: Account, approval_info: ApprovalInfo) -> bool:
+    """Save an approval in place of an earlier one for its spender. False if MAX_APPROVALS others are valid."""
+    now = ic.time()
+    spender = approval_info["spender"]
+    approval_id = _get_approval_id(approval_type, token_id, owner, spender)
+    owner_principal, owner_subaccount = owner["owner"].to_str(), _subaccount_to_hex(owner.get("subaccount"))
+    key = _approvals_key(approval_type, token_id, owner_principal, owner_subaccount)
+    others = [a._id for a in _approvals(key) if a.id != approval_id and (a.expires_at == 0 or a.expires_at > now)]
+    if len(others) >= MAX_APPROVALS:
+        return False
+    _drop_approvals(key, lambda a: a._id not in others)
+    NFTApproval(
+        id=approval_id,
+        approval_type=approval_type,
+        token_id=token_id,
+        owner_principal=owner_principal,
+        owner_subaccount=owner_subaccount,
+        spender_principal=spender["owner"].to_str(),
+        spender_subaccount=_subaccount_to_hex(spender.get("subaccount")),
+        expires_at=approval_info.get("expires_at") or 0,
+        created_at=approval_info.get("created_at_time") or now
+    )
+    _list_new_approvals()
+    return True
 
 
 def _next_tx_id() -> int:
@@ -559,6 +626,12 @@ def init_(args: InitArg) -> void:
         test_mode=1 if args.get("test") else 0
     )
     logger.info("NFT collection initialized")
+
+
+@post_upgrade
+def post_upgrade_() -> void:
+    """List the approvals that a build without the lists saved."""
+    _list_new_approvals()
 
 
 # =============================================================================
@@ -761,10 +834,7 @@ def icrc7_transfer(args: Vec[TransferArg]) -> Vec[Opt[TransferResult]]:
         token.owner_subaccount = _subaccount_to_hex(to_account.get("subaccount"))
         
         # Clear token-level approvals for this token
-        all_approvals = NFTApproval.instances()
-        for approval in all_approvals:
-            if approval.approval_type == "token" and approval.token_id == int(arg["token_id"]):
-                approval.delete()
+        _drop_approvals(_approvals_key("token", token.id), lambda a: True)
         
         # Log transaction
         memo = arg.get("memo")
@@ -811,11 +881,7 @@ def icrc37_get_token_approvals(token_id: nat, prev: Opt[Account], take: Opt[nat]
     if not token:
         return []
     
-    all_approvals = NFTApproval.instances()
-    token_approvals = [
-        a for a in all_approvals
-        if a.approval_type == "token" and a.token_id == int(token_id)
-    ]
+    token_approvals = _approvals(_approvals_key("token", token.id))
     
     # Filter expired
     now = ic.time()
@@ -852,13 +918,7 @@ def icrc37_get_collection_approvals(owner: Account, prev: Opt[Account], take: Op
     owner_principal = owner["owner"].to_str()
     owner_subaccount = _subaccount_to_hex(owner.get("subaccount"))
     
-    all_approvals = NFTApproval.instances()
-    collection_approvals = [
-        a for a in all_approvals
-        if a.approval_type == "collection"
-        and a.owner_principal == owner_principal
-        and a.owner_subaccount == owner_subaccount
-    ]
+    collection_approvals = _approvals(_approvals_key("collection", 0, owner_principal, owner_subaccount))
     
     # Filter expired
     now = ic.time()
@@ -918,19 +978,9 @@ def icrc37_approve_tokens(args: Vec[ApproveTokenArg]) -> Vec[Opt[ApproveTokenRes
         
         # Create approval
         spender = approval_info["spender"]
-        approval_id = _get_approval_id("token", int(arg["token_id"]), caller_account, spender)
-        
-        approval = NFTApproval(
-            id=approval_id,
-            approval_type="token",
-            token_id=int(arg["token_id"]),
-            owner_principal=caller.to_str(),
-            owner_subaccount=_subaccount_to_hex(approval_info.get("from_subaccount")),
-            spender_principal=spender["owner"].to_str(),
-            spender_subaccount=_subaccount_to_hex(spender.get("subaccount")),
-            expires_at=approval_info.get("expires_at") or 0,
-            created_at=approval_info.get("created_at_time") or ic.time()
-        )
+        if not _approve("token", token.id, caller_account, approval_info):
+            results.append(ApproveTokenResult(Err=ApproveTokenError(GenericError=TOO_MANY_APPROVALS)))
+            continue
         
         tx_id = _log_transaction(
             kind="approve",
@@ -960,19 +1010,9 @@ def icrc37_approve_collection(args: Vec[ApproveCollectionArg]) -> Vec[Opt[Approv
         )
         spender = approval_info["spender"]
         
-        approval_id = _get_approval_id("collection", 0, caller_account, spender)
-        
-        approval = NFTApproval(
-            id=approval_id,
-            approval_type="collection",
-            token_id=0,
-            owner_principal=caller.to_str(),
-            owner_subaccount=_subaccount_to_hex(approval_info.get("from_subaccount")),
-            spender_principal=spender["owner"].to_str(),
-            spender_subaccount=_subaccount_to_hex(spender.get("subaccount")),
-            expires_at=approval_info.get("expires_at") or 0,
-            created_at=approval_info.get("created_at_time") or ic.time()
-        )
+        if not _approve("collection", 0, caller_account, approval_info):
+            results.append(ApproveCollectionResult(Err=ApproveCollectionError(GenericError=TOO_MANY_APPROVALS)))
+            continue
         
         tx_id = _log_transaction(
             kind="approve_collection",
@@ -1012,21 +1052,17 @@ def icrc37_revoke_token_approvals(args: Vec[RevokeTokenApprovalArg]) -> Vec[Opt[
             continue
         
         spender = arg.get("spender")
+        key = _approvals_key("token", token.id)
         if spender:
             # Revoke specific approval
-            approval_id = _get_approval_id("token", int(arg["token_id"]), caller_account, spender)
-            approval = NFTApproval[approval_id]
-            if not approval:
+            approval_id = _get_approval_id("token", token.id, caller_account, spender)
+            if not NFTApproval[approval_id]:
                 results.append(RevokeTokenApprovalResult(Err=RevokeTokenApprovalError(ApprovalDoesNotExist=null)))
                 continue
-            approval.delete()
+            _drop_approvals(key, lambda a: a.id == approval_id)
         else:
             # Revoke all approvals for this token
-            all_approvals = NFTApproval.instances()
-            for approval in all_approvals:
-                if approval.approval_type == "token" and approval.token_id == int(arg["token_id"]):
-                    if approval.owner_principal == caller.to_str():
-                        approval.delete()
+            _drop_approvals(key, lambda a: a.owner_principal == caller.to_str())
         
         tx_id = _log_transaction(
             kind="revoke",
@@ -1053,22 +1089,17 @@ def icrc37_revoke_collection_approvals(args: Vec[RevokeCollectionApprovalArg]) -
         )
         
         spender = arg.get("spender")
+        key = _approvals_key("collection", 0, caller.to_str(), _subaccount_to_hex(arg.get("from_subaccount")))
         if spender:
             # Revoke specific collection approval
             approval_id = _get_approval_id("collection", 0, caller_account, spender)
-            approval = NFTApproval[approval_id]
-            if not approval:
+            if not NFTApproval[approval_id]:
                 results.append(RevokeCollectionApprovalResult(Err=RevokeCollectionApprovalError(ApprovalDoesNotExist=null)))
                 continue
-            approval.delete()
+            _drop_approvals(key, lambda a: a.id == approval_id)
         else:
             # Revoke all collection approvals for this owner
-            all_approvals = NFTApproval.instances()
-            owner_sub = _subaccount_to_hex(arg.get("from_subaccount"))
-            for approval in all_approvals:
-                if approval.approval_type == "collection":
-                    if approval.owner_principal == caller.to_str() and approval.owner_subaccount == owner_sub:
-                        approval.delete()
+            _drop_approvals(key, lambda a: True)
         
         tx_id = _log_transaction(
             kind="revoke_collection",
@@ -1134,10 +1165,7 @@ def icrc37_transfer_from(args: Vec[TransferFromArg]) -> Vec[Opt[TransferFromResu
         token.owner_subaccount = _subaccount_to_hex(to_account.get("subaccount"))
         
         # Clear token-level approvals for this token
-        all_approvals = NFTApproval.instances()
-        for approval in all_approvals:
-            if approval.approval_type == "token" and approval.token_id == int(arg["token_id"]):
-                approval.delete()
+        _drop_approvals(_approvals_key("token", token.id), lambda a: True)
         
         # Log transaction
         memo = arg.get("memo")
@@ -1184,7 +1212,10 @@ def mint(arg: MintArg) -> MintResult:
         token_id = collection.next_token_id
         collection.next_token_id = token_id + 1
     else:
-        token_id = int(requested_token_id)
+        if type(requested_token_id) is not int or requested_token_id < 0:
+            message = "The token_id must be a whole number, not negative"
+            return MintResult(Err=MintError(GenericError=GenericError(error_code=1, message=message)))
+        token_id = requested_token_id
         # Keep the counter ahead of any explicitly chosen ID.
         if collection.next_token_id <= token_id:
             collection.next_token_id = token_id + 1
@@ -1265,9 +1296,7 @@ def force_transfer(arg: ForceTransferArg) -> AuthorityResult:
     token.owner_subaccount = _subaccount_to_hex(to_account.get("subaccount"))
 
     # Clear token-level approvals granted by the previous owner
-    for approval in NFTApproval.instances():
-        if approval.approval_type == "token" and approval.token_id == int(arg["token_id"]):
-            approval.delete()
+    _drop_approvals(_approvals_key("token", token.id), lambda a: True)
 
     memo = arg.get("memo") or ""
     tx_id = _log_transaction(

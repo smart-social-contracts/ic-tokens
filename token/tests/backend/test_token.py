@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from types import ModuleType
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 # Create subscriptable mock types
@@ -191,6 +191,7 @@ class MockDatabase:
 
     @classmethod
     def init(cls, db_storage=None, audit_enabled=False):
+        cls.audit_enabled = audit_enabled
         cls._instance = cls()
 
     @classmethod
@@ -1125,6 +1126,84 @@ def test_test_transfer_denied_without_test_mode():
         return False
 
 
+def test_transfer_amounts_and_fees():
+    """Amounts are whole and not negative, the fee is the ledger's, and a transfer to
+    the same account changes nothing but the fee"""
+    try:
+        from main import (
+            OwnerHelper,
+            TokenConfig,
+            TokenHelper,
+            forced_transfer,
+            icrc1_transfer,
+            init_,
+            mint,
+        )
+
+        terms = {"name": "T", "symbol": "T", "decimals": 8, "total_supply": 9, "fee": 1}
+        with patch.object(mock_ic, "trap", side_effect=ValueError):
+            for bad in ({"fee": -5}, {"fee": 0.5}, {"total_supply": -5}):
+                try:
+                    init_({**terms, **bad})
+                except ValueError:
+                    continue
+                raise AssertionError(f"init took {bad}")
+
+        TokenConfig(key="test", value="false")
+        OwnerHelper.set_owner("aaaaa-aa")
+        bob = {"owner": MagicMock(to_str=lambda: "bob"), "subaccount": None}
+        own = {"owner": mock_ic.caller(), "subaccount": b"\x01"}
+        TokenHelper.set_balance("aaaaa-aa", 1_000_000)
+        TokenHelper.set_balance("aaaaa-aa", 1_000_000, b"\x01")
+        TokenHelper.set_balance("bob", 700)
+        TokenHelper.set_total_supply(2_000_700)
+
+        for amount in (-1, -700, 0.5, 100.0, True, "100", None, 2**128):
+            for result in (
+                icrc1_transfer({"to": bob, "amount": amount}),
+                mint({"to": bob, "amount": amount}),
+            ):
+                assert result["success"] is False, f"{amount!r}: {result}"
+                assert "whole number" in result["error"], f"{amount!r}: {result}"
+            result = forced_transfer({"from_": own, "to": bob, "amount": amount})
+            assert "whole number" in result.Err.GenericError, f"{amount!r}: {result}"
+        for fee in (0, 9_999, -1, 10_001):
+            result = icrc1_transfer({"to": bob, "amount": 1, "fee": fee})
+            assert result["success"] is False, f"{fee}: {result}"
+            assert "the fee is 10000" in result["error"], result
+        assert TokenHelper.get_balance("aaaaa-aa") == 1_000_000
+        assert TokenHelper.get_balance("aaaaa-aa", b"\x01") == 1_000_000
+        assert TokenHelper.get_balance("bob") == 700
+        assert TokenHelper.get_total_supply() == 2_000_700
+
+        to_self = {"from_subaccount": b"\x01", "to": own, "amount": 900_000}
+        assert icrc1_transfer(to_self)["success"] is True
+        assert TokenHelper.get_balance("aaaaa-aa", b"\x01") == 990_000
+        assert TokenHelper.get_total_supply() == 1_990_700
+        result = icrc1_transfer({"to": bob, "amount": 300, "fee": 10_000})
+        assert result["success"] is True, result
+        assert TokenHelper.get_balance("bob") == 1_000
+        assert TokenHelper.get_balance("aaaaa-aa") == 989_700
+        assert mint({"to": bob, "amount": 500})["new_balance"] == 1_500
+
+        print_success("transfer_amounts_and_fees tests passed")
+        return True
+    except Exception as e:
+        print_failure("transfer_amounts_and_fees tests failed", repr(e))
+        return False
+
+
+def test_no_audit_log():
+    """The database keeps no copy of each write in memory: nothing reads one"""
+    import main  # noqa: F401
+
+    if MockDatabase.audit_enabled:
+        print_failure("no_audit_log failed")
+        return False
+    print_success("no_audit_log tests passed")
+    return True
+
+
 def run_tests():
     """Run all tests and report results"""
     print(f"{BOLD}Running Token Backend Tests...{RESET}\n")
@@ -1155,6 +1234,8 @@ def run_tests():
         test_update_token_metadata_unauthorized,
         test_test_transfer,
         test_test_transfer_denied_without_test_mode,
+        test_transfer_amounts_and_fees,
+        test_no_audit_log,
         # Indexer tests
         test_transaction_helper_block_index,
         test_transaction_helper_log_transaction,
