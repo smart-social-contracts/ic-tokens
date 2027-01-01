@@ -244,7 +244,9 @@ def test_token_constants():
         assert (
             DEFAULT_TOKEN_NAME == "Simple Token"
         ), f"Expected 'Simple Token', got {DEFAULT_TOKEN_NAME}"
-        assert DEFAULT_TOKEN_SYMBOL == "SMPL", f"Expected 'SMPL', got {DEFAULT_TOKEN_SYMBOL}"
+        assert (
+            DEFAULT_TOKEN_SYMBOL == "SMPL"
+        ), f"Expected 'SMPL', got {DEFAULT_TOKEN_SYMBOL}"
         assert DEFAULT_TOKEN_DECIMALS == 8, f"Expected 8, got {DEFAULT_TOKEN_DECIMALS}"
         assert DEFAULT_TOKEN_FEE == 10_000, f"Expected 10000, got {DEFAULT_TOKEN_FEE}"
 
@@ -1009,12 +1011,15 @@ def test_mint_denied_without_test_mode():
 def test_update_token_metadata():
     """Owner can rename the token display name and symbol."""
     try:
-        from main import MetadataHelper, OwnerHelper, icrc1_symbol, update_token_metadata
+        from main import (
+            MetadataHelper,
+            OwnerHelper,
+            icrc1_symbol,
+            update_token_metadata,
+        )
 
         OwnerHelper.set_owner("aaaaa-aa")
-        result = update_token_metadata(
-            {"name": "REALMS Token", "symbol": "REALMS"}
-        )
+        result = update_token_metadata({"name": "REALMS Token", "symbol": "REALMS"})
         assert result["success"] is True, f"Update failed: {result}"
         assert result["symbol"] == "REALMS"
         assert MetadataHelper.get_symbol() == "REALMS"
